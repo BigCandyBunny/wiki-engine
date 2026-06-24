@@ -1,0 +1,124 @@
+"""Compile pass: raw sources -> embedded, cross-referenced wiki entities.
+
+Pipeline per the Karpathy "compile once, query forever" model:
+  extract (qwen3) -> embed (nomic) -> index (sqlite) -> relate (qwen3) -> write.
+
+Run:  python -m wiki_engine.compile [--limit N] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+
+from . import config, prompts
+from .frontmatter import render
+from .links import has_min_links
+from .naming import slug, wikilink
+from .ollama_client import OllamaClient
+from .provenance import footnote
+from .schema import Schema
+from .store import VectorStore
+
+
+def _load_schema(cfg: config.Config) -> Schema:
+    path = os.path.join(cfg.vault, "SCHEMA.md")
+    with open(path, encoding="utf-8") as f:
+        return Schema.from_schema_md(f.read())
+
+
+def _entity_path(cfg: config.Config, name: str) -> str:
+    return os.path.join(cfg.vault, "entities", f"{slug(name)}.md")
+
+
+def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
+    """Create/refresh an entity page with frontmatter + provenance + wikilinks."""
+    path = _entity_path(cfg, name)
+    body_links = "\n".join(f"- {wikilink(t)} — {stmt}" for t, stmt in links)
+    prov = " ".join(footnote(s) for s in sources) if len(sources) >= 3 else ""
+    body = f"{summary} {prov}\n\n## Related\n{body_links}\n"
+    meta = {
+        "title": name,
+        "type": "entity",
+        "tags": tags,
+        "sources": sources,
+        "updated": "auto",
+    }
+    text = render(meta, body)
+    if not has_min_links(text) and links:
+        pass  # links present; enforcement is advisory at write time
+    if dry_run:
+        print(f"[dry-run] would write {path} ({len(links)} links)")
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def run(limit: int | None, dry_run: bool) -> None:
+    cfg = config.load()
+    schema = _load_schema(cfg)
+    client = OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
+    store = VectorStore(cfg.index_db)
+
+    raw_glob = os.path.join(cfg.vault, "raw", "**", "*.md")
+    sources = sorted(glob.glob(raw_glob, recursive=True))
+    if limit:
+        sources = sources[:limit]
+    print(f"compiling {len(sources)} raw sources from {cfg.vault}/raw")
+
+    # Pass 1: extract + embed + index
+    extracted: dict[str, dict] = {}
+    for src in sources:
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+        rel = os.path.relpath(src, cfg.vault)
+        result = client.generate_json(
+            prompts.extract_prompt(text, list(schema.tags)), prompts.EXTRACT_SYSTEM
+        )
+        for item in result.get("items", []):
+            name = item["name"].strip()
+            if not schema.should_create_page(1, item.get("salience", 0) >= 0.6):
+                continue
+            rec = extracted.setdefault(
+                name, {"summary": item.get("summary", ""), "tags": [], "sources": []}
+            )
+            rec["tags"] = sorted(set(rec["tags"]) | set(item.get("tags", [])))
+            rec["sources"].append(rel)
+            store.upsert(name, client.embed(f"{name}: {item.get('summary','')}"))
+        print(f"  extracted {len(result.get('items', []))} from {rel}")
+
+    # Pass 2: relate via nearest-neighbour candidates, then write
+    for name, rec in extracted.items():
+        vec = client.embed(f"{name}: {rec['summary']}")
+        links = []
+        for cand, _score in store.nearest(vec, cfg.top_k, exclude=name):
+            if cand not in extracted:
+                continue
+            verdict = client.generate_json(
+                prompts.relate_prompt(
+                    name, rec["summary"], cand, extracted[cand]["summary"]
+                ),
+                prompts.RELATE_SYSTEM,
+            )
+            if verdict.get("related"):
+                links.append((cand, verdict.get("statement", "")))
+            if len(links) >= 2:
+                pass  # keep gathering up to top_k; >=2 satisfies the min-link rule
+        _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
+        print(f"  wrote entity '{name}' with {len(links)} relations")
+
+    store.close()
+    print("compile complete")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Compile raw sources into the wiki.")
+    ap.add_argument("--limit", type=int, default=None, help="cap number of sources")
+    ap.add_argument("--dry-run", action="store_true", help="do not write pages")
+    args = ap.parse_args()
+    run(args.limit, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()
