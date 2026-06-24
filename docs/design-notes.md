@@ -1,0 +1,127 @@
+# aios-wiki — Design Notes
+
+Captured 2026-06-24. Background reasoning behind the Karpathy-style wiki + the
+Qwen relation engine, the role of vectorization, the complexity profile, and
+how formal ontologies fit. This is a living design doc, not a changelog.
+
+## 1. System at a glance
+
+- **Two vaults** on the data SSD (`/mnt/data/vaults`):
+  - `aios-context/` — the PARA knowledge hub (git clone, ~9,200 notes).
+  - `aios-wiki/` — the "compile once, query forever" wiki. `raw/articles/hub`
+    is a read-only symlink to the hub's `2-areas/`; that hub IS the raw corpus.
+- **Engine** (`wiki-engine/`): extract → embed → index → relate → write, + lint.
+  Models via Ollama on `.16`: `qwen3:8b` (generation), `nomic-embed-text` (768d).
+- **Hermes (.25)** mounts the wiki over SSHFS (wiki RW, raw RO).
+
+## 2. Why "compile once, query forever" (vs RAG)
+
+Classic RAG re-discovers knowledge on *every* query: embed the question,
+retrieve chunks, stuff the prompt, synthesize. The cost and the synthesis are
+paid per query, and nothing accumulates.
+
+This wiki inverts it: knowledge is **compiled once** into cross-referenced
+pages (entities/concepts/comparisons), contradictions flagged, links built. A
+query then *reads pre-synthesized pages* — no retrieval-and-resynthesis loop.
+The graph is the durable asset; queries are cheap reads against it.
+
+## 3. Vectorization — where and why
+
+Embeddings are used at **build time as a candidate generator**, not at query
+time as a retrieval index. Concretely:
+
+- **Index pass:** each extracted entity is embedded (`"{name}: {summary}"`) and
+  its vector stored (`VectorStore`, SQLite BLOB).
+- **Relate pass:** for each entity we take its **top-K nearest neighbours by
+  cosine** and send *only those candidates* to Qwen to label the relationship.
+
+So vectors do **recall** (which entities might be related); the LLM does
+**precision + labelling** (are they related, and how). We deliberately do **not**
+embed raw chunks for query-time retrieval — that would be RAG, which this design
+is consciously replacing.
+
+## 4. Complexity — how we avoid O(n²)
+
+The naive "relate everything" is O(n²) LLM calls — fatal at 9k+ entities.
+
+| Step | Naive | Here |
+|------|-------|------|
+| LLM relating | O(n²) calls | **O(n·K)** — K≈8 candidates per entity, from vectors |
+| Recall (cosine) | O(n²) | O(n²) FLOPs, but a vectorised numpy matmul; matrix loaded **once** |
+| Re-embedding | per pass | stored vectors **reused** (no re-embed in relate pass) |
+
+The LLM cost — the only expensive axis — is reduced from quadratic to **linear
+in entities × candidates** by the vector candidate-gen. The remaining O(n²) is
+the cosine recall, which is cheap in FLOPs (numpy) up to ~100k vectors.
+
+**Known wart fixed (2026-06-24):** the relate pass previously re-embedded each
+entity and reloaded the entire vector table from SQLite *per entity* — that's
+O(n²) DB I/O and redundant embedding. Now: load the matrix once, reuse stored
+vectors.
+
+**Upgrade path when n outgrows brute-force cosine:** swap the recall for an ANN
+index — `pgvector` HNSW/IVFFlat (the `catalyze-postgres` container already has
+the extension), or `hnswlib`/`faiss`/`sqlite-vec`. The `VectorStore` API was
+kept thin so this is a drop-in; nothing else changes.
+
+## 5. Ontologies for drift (tag *and* relation)
+
+Observed drift: Qwen invents tags outside the taxonomy (e.g. `technology`) and
+free-form relation predicates (`depends-on`, `complements`, `relates-to`).
+
+Reflections:
+
+- **Relation-drift matters more than tag-drift.** Free-text predicates make the
+  graph un-queryable. A **controlled predicate set** is the highest-leverage fix
+  for a system whose purpose is *relating* entities — verbs over nouns.
+- **Ontologies also buy dedup + disambiguation** (`altLabel`s collapse "PSV" /
+  "pressure safety valve" / "relief valve") and **formal contradiction checks**
+  (reasoner/SHACL) that can back the `contested:`/`contradictions:` fields.
+- **Coverage mismatch — the sharp caveat.** Today's corpus is ~80% agentic-AI /
+  LLM / software. An Oil & Gas ontology constrains *none* of that. Ontologies
+  discipline the **industrial** areas (`thermodynamics`, `process-equipment`,
+  `process-simulation`, `lean-manufacturing`); the AI bulk needs a different
+  module (e.g. the Computer Science Ontology, CSO). This is **per-domain
+  modules**, not one switch.
+
+Real ontologies by domain (adopt **modular subsets**, not the whole thing):
+
+- **Oil & Gas / process plants:** ISO 15926 (+ POSC Caesar RDL) — powerful but
+  heavyweight; Energistics WITSML/PRODML/RESQML; PPDM (upstream data).
+- **Energy / grid:** CIM (IEC 61970/61968); SAREF + SAREF4ENER.
+- **Manufacturing:** ISA-95 / IEC 62264; Industrial Ontologies Foundry (IOF,
+  BFO-grounded — the serious current effort).
+- **Cross-cutting:** QUDT (units/quantities); BFO (ISO/IEC 21838) upper ontology.
+- **AI / software:** Computer Science Ontology (CSO).
+
+**LLM ↔ formal-ontology impedance.** LLMs map fuzzily; they do not respect
+strict OWL semantics. An 8B local model will not reliably ground to a formal
+ontology by prompt instruction alone — you need an explicit grounding step.
+
+**Recommended path (cheap → rich):**
+
+1. **Controlled predicate vocabulary** in `SCHEMA.md` + lint check. *(Done — see §6.)*
+2. **Embedding-based grounding** — embed ontology class label+definition into
+   the *same* vector index; link each entity to its nearest class above a
+   threshold; LLM only confirms. Reuses the embedder + store we already have.
+   No-match → flag for review (same mechanism as UNKNOWN-TAGS today).
+3. **Modular adoption** — IOF Core + QUDT for industrial, CSO for AI; `SCHEMA.md`
+   stays a small upper vocabulary that points at these modules per area.
+
+Treat ontologies as **closed-world constraints applied at compile via
+grounding**, not as a formal layer to reason over. Keep `raw/`/`inbox` free-text;
+grounding happens at compile, never at capture.
+
+## 6. Decisions implemented now (minimum)
+
+- **Controlled predicate vocabulary** (§5 step 1): `predicates` list in
+  `SCHEMA.md`; Qwen must choose from it; out-of-vocab predicates are coerced to
+  `related-to` at compile and flagged by lint.
+- **Relate-pass efficiency** (§4): reuse stored vectors, load the cosine matrix
+  once — removes the O(n²) DB reloads and the redundant re-embedding.
+
+## 7. Open / future
+
+- ANN recall index (pgvector HNSW) when entity count outgrows brute-force cosine.
+- Ontology grounding seam (§5 step 2) + first domain module (IOF Core or CSO).
+- Full-corpus nightly compile + lint (cron) once predicate/tag drift is tuned.

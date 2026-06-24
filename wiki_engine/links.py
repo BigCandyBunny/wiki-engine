@@ -10,6 +10,9 @@ import re
 # [[Target]] or [[Target|alias]] — capture the target, ignore the alias.
 _WIKILINK = re.compile(r"\[\[([^\[\]|]+?)(?:\|[^\[\]]*)?\]\]")
 
+# Relation bullet: "- [[slug|Title]] — **predicate** — statement"
+_REL_PREDICATE = re.compile(r"^- \[\[[^\]]+\]\] — \*\*([a-z][a-z0-9-]*)\*\*", re.M)
+
 
 def extract_wikilinks(text: str) -> list[str]:
     """Targets in first-seen order, de-duplicated."""
@@ -37,6 +40,11 @@ def find_orphans(pages: dict[str, str]) -> list[str]:
             if target != name:
                 inbound.add(target)
     return [name for name in pages if name not in inbound]
+
+
+def extract_relation_predicates(text: str) -> list[str]:
+    """Predicates used in `## Related` bullets, in order of appearance."""
+    return _REL_PREDICATE.findall(text)
 
 
 def find_broken_links(pages: dict[str, str]) -> list[tuple[str, str]]:

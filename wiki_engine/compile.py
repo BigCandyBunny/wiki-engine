@@ -18,7 +18,7 @@ from .naming import slug, wikilink
 from .ollama_client import OllamaClient
 from .provenance import footnote
 from .schema import Schema
-from .store import VectorStore
+from .store import VectorStore, top_k_cosine
 
 
 def _load_schema(cfg: config.Config) -> Schema:
@@ -34,7 +34,9 @@ def _entity_path(cfg: config.Config, name: str) -> str:
 def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
     """Create/refresh an entity page with frontmatter + provenance + wikilinks."""
     path = _entity_path(cfg, name)
-    body_links = "\n".join(f"- {wikilink(t)} — {stmt}" for t, stmt in links)
+    body_links = "\n".join(
+        f"- {wikilink(t)} — **{pred}** — {stmt}" for t, pred, stmt in links
+    )
     prov = " ".join(footnote(s) for s in sources) if len(sources) >= 3 else ""
     body = f"{summary} {prov}\n\n## Related\n{body_links}\n"
     meta = {
@@ -94,17 +96,27 @@ def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> 
             store.upsert(name, client.embed(f"{name}: {item.get('summary','')}"))
         print(f"  extracted {len(result.get('items', []))} from {rel}")
 
-    # Pass 2: relate via nearest-neighbour candidates, then write
+    # Pass 2: relate via nearest-neighbour candidates, then write.
+    # Load the vector matrix ONCE and reuse stored vectors — no per-entity
+    # re-embedding, no per-entity table reload (avoids O(n^2) DB I/O).
+    names, matrix = store.all_vectors()
+    row = {n: i for i, n in enumerate(names)}
     for name, rec in extracted.items():
-        vec = client.embed(f"{name}: {rec['summary']}")
+        i = row.get(name)
+        if i is None:
+            continue
+        # nearest from the preloaded matrix; +1 then drop self
+        neighbours = top_k_cosine(matrix[i], matrix, cfg.top_k + 1)
+        candidates = [names[j] for j, _ in neighbours if names[j] != name][: cfg.top_k]
         links = []
-        for cand, _score in store.nearest(vec, cfg.top_k, exclude=name):
+        for cand in candidates:
             if cand not in extracted:
                 continue
             try:
                 verdict = client.generate_json(
                     prompts.relate_prompt(
-                        name, rec["summary"], cand, extracted[cand]["summary"]
+                        name, rec["summary"], cand, extracted[cand]["summary"],
+                        sorted(schema.predicates),
                     ),
                     prompts.RELATE_SYSTEM,
                 )
@@ -112,7 +124,8 @@ def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> 
                 print(f"    skip relate {name}->{cand}: {type(e).__name__}")
                 continue
             if verdict.get("related"):
-                links.append((cand, verdict.get("statement", "")))
+                pred = schema.coerce_predicate(verdict.get("predicate", ""))
+                links.append((cand, pred, verdict.get("statement", "")))
         _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
         print(f"  wrote entity '{name}' with {len(links)} relations")
 

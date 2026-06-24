@@ -4,6 +4,7 @@ from wiki_engine.links import (
     has_min_links,
     find_orphans,
     find_broken_links,
+    extract_relation_predicates,
 )
 
 
@@ -40,3 +41,13 @@ def test_find_broken_links_flags_targets_with_no_page():
         "B": "back to [[A]]",
     }
     assert find_broken_links(pages) == [("A", "Ghost")]
+
+
+def test_extract_relation_predicates_from_related_bullets():
+    text = (
+        "## Related\n"
+        "- [[a|A]] — **depends-on** — needs A at runtime\n"
+        "- [[b|B]] — **is-a** — a kind of B\n"
+        "- [[c|C]] — plain line without predicate\n"
+    )
+    assert extract_relation_predicates(text) == ["depends-on", "is-a"]

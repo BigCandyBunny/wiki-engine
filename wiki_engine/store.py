@@ -49,6 +49,23 @@ class VectorStore:
         )
         self.conn.commit()
 
+    def get(self, name: str):
+        """Return the stored vector for an entity, or None."""
+        row = self.conn.execute(
+            "SELECT vec FROM entities WHERE name=?", (name,)
+        ).fetchone()
+        return None if row is None else _unpack(row[0])
+
+    def all_vectors(self):
+        """Load every (name, vector) once: returns (names, matrix). For reuse
+        across many neighbour queries without re-reading the table each time."""
+        rows = self.conn.execute("SELECT name, vec FROM entities").fetchall()
+        if not rows:
+            return [], np.empty((0, 0), dtype=np.float32)
+        names = [n for n, _ in rows]
+        matrix = np.vstack([_unpack(v) for _, v in rows])
+        return names, matrix
+
     def nearest(self, vec: list[float], k: int, exclude: str | None = None):
         rows = self.conn.execute("SELECT name, vec FROM entities").fetchall()
         rows = [(n, v) for n, v in rows if n != exclude]

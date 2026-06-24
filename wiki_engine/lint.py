@@ -12,7 +12,12 @@ import os
 
 from . import config
 from .frontmatter import parse
-from .links import find_orphans, find_broken_links, has_min_links
+from .links import (
+    find_orphans,
+    find_broken_links,
+    has_min_links,
+    extract_relation_predicates,
+)
 from .schema import Schema
 
 WIKI_DIRS = ("entities", "concepts", "comparisons", "queries")
@@ -57,6 +62,13 @@ def run() -> int:
         if unknown:
             print(f"UNKNOWN-TAGS  {name}: {unknown}")
             problems += 1
+        if schema.predicates:
+            bad_preds = sorted(
+                {p for p in extract_relation_predicates(text) if p not in schema.predicates}
+            )
+            if bad_preds:
+                print(f"UNKNOWN-PRED  {name}: {bad_preds}")
+                problems += 1
         if text.count("\n") > schema.max_page_lines:
             print(f"OVERSIZED     {name}: > {schema.max_page_lines} lines")
             problems += 1

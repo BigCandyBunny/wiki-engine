@@ -29,13 +29,22 @@ RELATE_SYSTEM = (
 )
 
 
-def relate_prompt(entity: str, entity_summary: str, candidate: str, candidate_summary: str) -> str:
+def relate_prompt(
+    entity: str,
+    entity_summary: str,
+    candidate: str,
+    candidate_summary: str,
+    predicates: list[str] | None = None,
+) -> str:
+    vocab = ", ".join(sorted(predicates)) if predicates else (
+        "is-a, part-of, depends-on, uses, implements, enables, competes-with, "
+        "alternative-to, complements, contradicts, precedes, related-to"
+    )
     return (
         f'Entity A: "{entity}" — {entity_summary}\n'
         f'Entity B: "{candidate}" — {candidate_summary}\n\n'
-        "Are A and B meaningfully related? If yes, give a short directional "
-        "predicate (e.g. 'implements', 'competes-with', 'is-a', 'depends-on', "
-        "'contradicts').\n"
-        'Return JSON: {"related": true|false, "predicate": "...", '
+        "Are A and B meaningfully related? If yes, choose the single best "
+        f"directional predicate ONLY from this list: {vocab}.\n"
+        'Return JSON: {"related": true|false, "predicate": "<one from the list>", '
         '"statement": "one sentence describing the relationship"}.'
     )

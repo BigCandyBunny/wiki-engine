@@ -1,6 +1,6 @@
 import numpy as np
 
-from wiki_engine.store import top_k_cosine
+from wiki_engine.store import top_k_cosine, VectorStore
 from wiki_engine.ollama_client import _parse_json
 
 
@@ -28,3 +28,17 @@ def test_parse_json_strips_qwen_think_block():
 def test_parse_json_extracts_embedded_object():
     raw = 'Here is the result: {"ok": true} hope that helps'
     assert _parse_json(raw) == {"ok": True}
+
+
+def test_store_get_returns_stored_vector_and_all_vectors(tmp_path):
+    store = VectorStore(str(tmp_path / "idx" / "v.db"))
+    store.upsert("Alpha", [1.0, 0.0, 0.0])
+    store.upsert("Beta", [0.0, 1.0, 0.0])
+
+    assert list(store.get("Alpha")) == [1.0, 0.0, 0.0]
+    assert store.get("Missing") is None
+
+    names, matrix = store.all_vectors()
+    assert sorted(names) == ["Alpha", "Beta"]
+    assert matrix.shape == (2, 3)
+    store.close()
