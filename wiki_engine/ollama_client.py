@@ -31,10 +31,14 @@ class OllamaClient:
         return r.json()["embedding"]
 
     def generate_json(self, prompt: str, system: str | None = None):
-        """Generate and parse a JSON object/array. Uses Ollama's JSON mode."""
+        """Generate and parse a JSON object/array. Uses Ollama's JSON mode.
+
+        `/no_think` disables qwen3's reasoning so the response is compact JSON,
+        which is both faster and far less likely to be malformed.
+        """
         payload = {
             "model": self.gen_model,
-            "prompt": prompt,
+            "prompt": prompt + "\n/no_think",
             "stream": False,
             "format": "json",
             "options": {"temperature": 0.2},

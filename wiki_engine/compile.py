@@ -55,11 +55,11 @@ def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
         f.write(text)
 
 
-def run(limit: int | None, dry_run: bool) -> None:
-    cfg = config.load()
+def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> None:
+    cfg = cfg or config.load()
     schema = _load_schema(cfg)
-    client = OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
-    store = VectorStore(cfg.index_db)
+    client = client or OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
+    store = store or VectorStore(cfg.index_db)
 
     raw_glob = os.path.join(cfg.vault, "raw", "**", "*.md")
     sources = sorted(glob.glob(raw_glob, recursive=True))
@@ -67,15 +67,21 @@ def run(limit: int | None, dry_run: bool) -> None:
         sources = sources[:limit]
     print(f"compiling {len(sources)} raw sources from {cfg.vault}/raw")
 
-    # Pass 1: extract + embed + index
+    # Pass 1: extract + embed + index. A bad model response skips one source.
     extracted: dict[str, dict] = {}
+    skipped = 0
     for src in sources:
         with open(src, encoding="utf-8") as f:
             text = f.read()
         rel = os.path.relpath(src, cfg.vault)
-        result = client.generate_json(
-            prompts.extract_prompt(text, list(schema.tags)), prompts.EXTRACT_SYSTEM
-        )
+        try:
+            result = client.generate_json(
+                prompts.extract_prompt(text, list(schema.tags)), prompts.EXTRACT_SYSTEM
+            )
+        except Exception as e:  # malformed JSON, timeout, etc. — skip, keep going
+            skipped += 1
+            print(f"  SKIP extract {rel}: {type(e).__name__}")
+            continue
         for item in result.get("items", []):
             name = item["name"].strip()
             if not schema.should_create_page(1, item.get("salience", 0) >= 0.6):
@@ -95,21 +101,23 @@ def run(limit: int | None, dry_run: bool) -> None:
         for cand, _score in store.nearest(vec, cfg.top_k, exclude=name):
             if cand not in extracted:
                 continue
-            verdict = client.generate_json(
-                prompts.relate_prompt(
-                    name, rec["summary"], cand, extracted[cand]["summary"]
-                ),
-                prompts.RELATE_SYSTEM,
-            )
+            try:
+                verdict = client.generate_json(
+                    prompts.relate_prompt(
+                        name, rec["summary"], cand, extracted[cand]["summary"]
+                    ),
+                    prompts.RELATE_SYSTEM,
+                )
+            except Exception as e:  # bad response — skip this candidate pair
+                print(f"    skip relate {name}->{cand}: {type(e).__name__}")
+                continue
             if verdict.get("related"):
                 links.append((cand, verdict.get("statement", "")))
-            if len(links) >= 2:
-                pass  # keep gathering up to top_k; >=2 satisfies the min-link rule
         _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
         print(f"  wrote entity '{name}' with {len(links)} relations")
 
     store.close()
-    print("compile complete")
+    print(f"compile complete: {len(extracted)} entities, {skipped} sources skipped")
 
 
 def main() -> None:
