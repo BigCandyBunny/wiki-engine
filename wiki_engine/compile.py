@@ -16,7 +16,7 @@ from .frontmatter import render
 from .links import has_min_links
 from .naming import slug, wikilink
 from .ollama_client import OllamaClient
-from .provenance import footnote
+from .provenance import content_sha256, footnote
 from .schema import Schema
 from .store import VectorStore, top_k_cosine
 
@@ -57,7 +57,8 @@ def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
         f.write(text)
 
 
-def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> None:
+def run(limit: int | None, dry_run: bool, full: bool = False,
+        cfg=None, client=None, store=None) -> None:
     cfg = cfg or config.load()
     schema = _load_schema(cfg)
     client = client or OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
@@ -67,15 +68,21 @@ def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> 
     sources = sorted(glob.glob(raw_glob, recursive=True))
     if limit:
         sources = sources[:limit]
-    print(f"compiling {len(sources)} raw sources from {cfg.vault}/raw")
+    mode = "full" if full else "incremental"
+    print(f"compiling ({mode}) {len(sources)} raw sources from {cfg.vault}/raw")
 
-    # Pass 1: extract + embed + index. A bad model response skips one source.
-    extracted: dict[str, dict] = {}
-    skipped = 0
+    # Pass 1: extract NEW/CHANGED sources only (sha ledger). Records persist so a
+    # later run can relate against entities it didn't re-read this run.
+    touched: set[str] = set()
+    skipped = unchanged = 0
     for src in sources:
         with open(src, encoding="utf-8") as f:
             text = f.read()
         rel = os.path.relpath(src, cfg.vault)
+        sha = content_sha256(text)
+        if not full and store.source_hash(rel) == sha:
+            unchanged += 1
+            continue
         try:
             result = client.generate_json(
                 prompts.extract_prompt(text, list(schema.tags)), prompts.EXTRACT_SYSTEM
@@ -85,39 +92,49 @@ def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> 
             print(f"  SKIP extract {rel}: {type(e).__name__}")
             continue
         for item in result.get("items", []):
-            name = item["name"].strip()
-            if not schema.should_create_page(1, item.get("salience", 0) >= 0.6):
+            name = item.get("name", "").strip()
+            if not name:
                 continue
-            rec = extracted.setdefault(
-                name, {"summary": item.get("summary", ""), "tags": [], "sources": []}
-            )
-            rec["tags"] = sorted(set(rec["tags"]) | set(item.get("tags", [])))
-            rec["sources"].append(rel)
-            store.upsert(name, client.embed(f"{name}: {item.get('summary','')}"))
+            prev = store.get_record(name)
+            summary = item.get("summary") or (prev["summary"] if prev else "")
+            tags = sorted(set(prev["tags"] if prev else []) | set(item.get("tags", [])))
+            srcs = sorted(set(prev["sources"] if prev else []) | {rel})
+            central = bool(prev and prev["central"]) or item.get("salience", 0) >= 0.6
+            store.upsert_record(name, client.embed(f"{name}: {summary}"),
+                                summary, tags, srcs, central)
+            touched.add(name)
+        store.set_source_hash(rel, sha)
         print(f"  extracted {len(result.get('items', []))} from {rel}")
 
-    # Pass 2: relate via nearest-neighbour candidates, then write.
-    # Load the vector matrix ONCE and reuse stored vectors — no per-entity
-    # re-embedding, no per-entity table reload (avoids O(n^2) DB I/O).
+    # Pass 2: relate ONLY touched entities, against the FULL persisted set.
+    # Matrix loaded once; stored vectors reused (no re-embed, no O(n^2) DB I/O).
     names, matrix = store.all_vectors()
     row = {n: i for i, n in enumerate(names)}
-    for name, rec in extracted.items():
+
+    def page_worthy(record) -> bool:
+        return schema.should_create_page(len(record["sources"]), record["central"])
+
+    written = 0
+    for name in sorted(touched):
+        rec = store.get_record(name)
+        if rec is None or not page_worthy(rec):
+            continue  # sub-threshold entities stay in the store, no page yet
         i = row.get(name)
         if i is None:
             continue
-        # nearest from the preloaded matrix; +1 then drop self
-        neighbours = top_k_cosine(matrix[i], matrix, cfg.top_k + 1)
-        candidates = [names[j] for j, _ in neighbours if names[j] != name][: cfg.top_k]
+        neighbours = top_k_cosine(matrix[i], matrix, cfg.top_k * 2 + 1)
         links = []
-        for cand in candidates:
-            if cand not in extracted:
+        for j, _ in neighbours:
+            cand = names[j]
+            if cand == name:
+                continue
+            crec = store.get_record(cand)
+            if crec is None or not page_worthy(crec):
                 continue
             try:
                 verdict = client.generate_json(
-                    prompts.relate_prompt(
-                        name, rec["summary"], cand, extracted[cand]["summary"],
-                        sorted(schema.predicates),
-                    ),
+                    prompts.relate_prompt(name, rec["summary"], cand, crec["summary"],
+                                          sorted(schema.predicates)),
                     prompts.RELATE_SYSTEM,
                 )
             except Exception as e:  # bad response — skip this candidate pair
@@ -126,19 +143,25 @@ def run(limit: int | None, dry_run: bool, cfg=None, client=None, store=None) -> 
             if verdict.get("related"):
                 pred = schema.coerce_predicate(verdict.get("predicate", ""))
                 links.append((cand, pred, verdict.get("statement", "")))
+            if len(links) >= cfg.top_k:
+                break
         _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
+        written += 1
         print(f"  wrote entity '{name}' with {len(links)} relations")
 
     store.close()
-    print(f"compile complete: {len(extracted)} entities, {skipped} sources skipped")
+    print(f"compile complete ({mode}): {written} pages written, {len(touched)} touched, "
+          f"{unchanged} unchanged, {skipped} skipped")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Compile raw sources into the wiki.")
     ap.add_argument("--limit", type=int, default=None, help="cap number of sources")
     ap.add_argument("--dry-run", action="store_true", help="do not write pages")
+    ap.add_argument("--full", action="store_true",
+                    help="reprocess every source, ignoring the unchanged-source ledger")
     args = ap.parse_args()
-    run(args.limit, args.dry_run)
+    run(args.limit, args.dry_run, full=args.full)
 
 
 if __name__ == "__main__":

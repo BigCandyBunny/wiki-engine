@@ -42,3 +42,23 @@ def test_store_get_returns_stored_vector_and_all_vectors(tmp_path):
     assert sorted(names) == ["Alpha", "Beta"]
     assert matrix.shape == (2, 3)
     store.close()
+
+
+def test_record_roundtrip_and_source_ledger(tmp_path):
+    store = VectorStore(str(tmp_path / "idx" / "v.db"))
+    store.upsert_record("Alpha", [1.0, 0.0], "a summary", ["llms"], ["raw/x.md"], True)
+
+    rec = store.get_record("Alpha")
+    assert rec["summary"] == "a summary"
+    assert rec["tags"] == ["llms"]
+    assert rec["sources"] == ["raw/x.md"]
+    assert rec["central"] is True
+    assert list(rec["vec"]) == [1.0, 0.0]
+    assert store.get_record("Missing") is None
+
+    assert store.source_hash("raw/x.md") is None
+    store.set_source_hash("raw/x.md", "deadbeef")
+    assert store.source_hash("raw/x.md") == "deadbeef"
+    store.set_source_hash("raw/x.md", "newsha")     # upsert overwrites
+    assert store.source_hash("raw/x.md") == "newsha"
+    store.close()

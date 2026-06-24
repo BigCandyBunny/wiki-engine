@@ -112,16 +112,29 @@ Treat ontologies as **closed-world constraints applied at compile via
 grounding**, not as a formal layer to reason over. Keep `raw/`/`inbox` free-text;
 grounding happens at compile, never at capture.
 
-## 6. Decisions implemented now (minimum)
+## 6. Decisions implemented
 
 - **Controlled predicate vocabulary** (§5 step 1): `predicates` list in
   `SCHEMA.md`; Qwen must choose from it; out-of-vocab predicates are coerced to
   `related-to` at compile and flagged by lint.
 - **Relate-pass efficiency** (§4): reuse stored vectors, load the cosine matrix
   once — removes the O(n²) DB reloads and the redundant re-embedding.
+- **Incremental compile**: a source ledger (`raw path → sha256`) in the index DB
+  skips unchanged sources — a re-run does zero LLM work on unchanged input.
+  Entity *records* (summary/tags/sources/central) persist, so a later run relates
+  a NEW entity against EXISTING ones without re-reading their sources. Only
+  *touched* entities are (re)written. `--full` forces a complete reprocess.
+  Page-creation threshold (≥2 sources, or central) is now enforced across runs
+  via the accumulated `sources` set. **The nightly cron is now incremental.**
+  - *Note:* across separate incremental runs, an existing page is not re-related
+    when a new neighbour appears — but Obsidian's backlinks surface the new→old
+    edge in graph view, so the connection is still visible. A from-scratch
+    `--full` run relates everything against the complete set.
 
 ## 7. Open / future
 
 - ANN recall index (pgvector HNSW) when entity count outgrows brute-force cosine.
 - Ontology grounding seam (§5 step 2) + first domain module (IOF Core or CSO).
-- Full-corpus nightly compile + lint (cron) once predicate/tag drift is tuned.
+- Tag-drift filter at write time (mirror of the predicate coercion).
+- Optional: re-relate the K nearest existing pages of each new entity, to make
+  backlinks bidirectional on disk rather than only in Obsidian's graph view.
