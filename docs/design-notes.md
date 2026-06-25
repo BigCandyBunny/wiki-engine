@@ -131,6 +131,38 @@ grounding happens at compile, never at capture.
     edge in graph view, so the connection is still visible. A from-scratch
     `--full` run relates everything against the complete set.
 
+## 6b. Batched relate, cloud generation, batch-walk (2026-06-25)
+
+After a string-`salience` crash killed the cold build at 24% (one un-coerced
+field aborted the whole run), three changes — built TDD, validated on a real
+local-Qwen run in an isolated vault:
+
+- **Batched relate.** Pass 2 now issues **one** LLM call per entity covering all
+  ~K neighbours (`relate_batch_prompt` → `{"relations":[…]}`), replacing the
+  per-pair inner loop. LLM calls drop from ~O(n·K) to ~O(n) — the decisive cost
+  *and* wall-clock lever (≈12× fewer relate calls). Targets are re-validated
+  against the candidate set, so a hallucinated target is dropped.
+- **Per-item resilience.** The extract loop wraps each item in try/except and
+  coerces numeric fields (`_as_float`) — one malformed item can no longer abort a
+  source or the batch (mirrors the existing per-source guard).
+- **Hybrid cloud generation.** `CloudClient` (OpenAI-compatible `/chat/completions`)
+  + `HybridClient` route **generation** to GLM-5.2 / Haiku while **embeddings stay
+  local** (free nomic). Selected via `WIKI_GEN_PROVIDER=cloud` + base_url/model/key.
+  An 8B local model is too weak for extraction/relation quality at this scale.
+- **Batch-walk.** `--limit N` now caps *processed* (post-skip) sources, so repeated
+  runs walk the corpus in batches (`deploy/run-batch.sh`, default 2000) — each
+  batch writes its pages and stops for inspection before more compute/cost.
+
+**Validated finding — cross-batch entity duplication (open).** A real run produced
+both `retrieval-augmented-generation.md` and `retrieval-augmented-generation-rag.md`
+for the same concept (and the extractor coined `Vector Database` vs `vector
+database`, which only merged by slug luck). The pipeline doesn't crash and lint
+passes, but the graph fragments one entity across surface forms. Batching doesn't
+cause this but makes it more visible. **Fix (next increment):** embedding-based
+dedup at upsert — before creating a new entity, check nearest existing vector
+above a threshold and merge/alias instead of forking. Reuses the store + embedder
+we already have (same mechanism as §5-step-2 grounding); no new O(n²).
+
 ## 7. Open / future
 
 - ANN recall index (pgvector HNSW) when entity count outgrows brute-force cosine.

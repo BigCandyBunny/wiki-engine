@@ -12,6 +12,7 @@ import glob
 import os
 
 from . import config, prompts
+from .cloud_client import CloudClient, HybridClient
 from .frontmatter import render
 from .links import has_min_links
 from .naming import slug, wikilink
@@ -19,6 +20,21 @@ from .ollama_client import OllamaClient
 from .provenance import content_sha256, footnote
 from .schema import Schema
 from .store import VectorStore, top_k_cosine
+
+
+def build_client(cfg: config.Config):
+    """Pick the generation backend from config. Embeddings are always local
+    (Ollama); only generation can be routed to a cloud model."""
+    ollama = OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
+    if cfg.gen_provider == "cloud":
+        if not (cfg.cloud_base_url and cfg.cloud_model and cfg.cloud_api_key):
+            raise SystemExit(
+                "WIKI_GEN_PROVIDER=cloud needs WIKI_CLOUD_BASE_URL, "
+                "WIKI_CLOUD_MODEL and WIKI_CLOUD_API_KEY to be set."
+            )
+        cloud = CloudClient(cfg.cloud_base_url, cfg.cloud_model, cfg.cloud_api_key)
+        return HybridClient(embed_client=ollama, gen_client=cloud)
+    return ollama
 
 
 def _as_float(value, default: float = 0.0) -> float:
@@ -70,21 +86,24 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
         cfg=None, client=None, store=None) -> None:
     cfg = cfg or config.load()
     schema = _load_schema(cfg)
-    client = client or OllamaClient(cfg.ollama_url, cfg.gen_model, cfg.embed_model)
+    client = client or build_client(cfg)
     store = store or VectorStore(cfg.index_db)
 
     raw_glob = os.path.join(cfg.vault, "raw", "**", "*.md")
     sources = sorted(glob.glob(raw_glob, recursive=True))
-    if limit:
-        sources = sources[:limit]
     mode = "full" if full else "incremental"
-    print(f"compiling ({mode}) {len(sources)} raw sources from {cfg.vault}/raw")
+    cap = f", batch of {limit}" if limit else ""
+    print(f"compiling ({mode}{cap}) over {len(sources)} raw sources from {cfg.vault}/raw")
 
     # Pass 1: extract NEW/CHANGED sources only (sha ledger). Records persist so a
     # later run can relate against entities it didn't re-read this run.
+    # `limit` caps the number of sources actually PROCESSED (post-skip), so
+    # repeated runs walk the corpus in batches instead of re-targeting the head.
     touched: set[str] = set()
-    skipped = unchanged = 0
+    skipped = unchanged = processed = 0
     for src in sources:
+        if limit and processed >= limit:
+            break
         with open(src, encoding="utf-8") as f:
             text = f.read()
         rel = os.path.relpath(src, cfg.vault)
@@ -92,6 +111,7 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
         if not full and store.source_hash(rel) == sha:
             unchanged += 1
             continue
+        processed += 1
         try:
             result = client.generate_json(
                 prompts.extract_prompt(text, list(schema.tags)), prompts.EXTRACT_SYSTEM
@@ -135,8 +155,11 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
         i = row.get(name)
         if i is None:
             continue
+        # Gather page-worthy neighbours, then label them all in ONE batched call
+        # (collapses the old O(K) per-entity LLM calls to O(1)).
         neighbours = top_k_cosine(matrix[i], matrix, cfg.top_k * 2 + 1)
-        links = []
+        candidates = []          # [(cand_name, cand_summary)]
+        cand_records = {}        # cand_name -> record (to re-validate the target)
         for j, _ in neighbours:
             cand = names[j]
             if cand == name:
@@ -144,20 +167,28 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             crec = store.get_record(cand)
             if crec is None or not page_worthy(crec):
                 continue
+            candidates.append((cand, crec["summary"]))
+            cand_records[cand] = crec
+
+        links = []
+        if candidates:
             try:
                 verdict = client.generate_json(
-                    prompts.relate_prompt(name, rec["summary"], cand, crec["summary"],
-                                          sorted(schema.predicates)),
-                    prompts.RELATE_SYSTEM,
+                    prompts.relate_batch_prompt(name, rec["summary"], candidates,
+                                                sorted(schema.predicates)),
+                    prompts.RELATE_BATCH_SYSTEM,
                 )
-            except Exception as e:  # bad response — skip this candidate pair
-                print(f"    skip relate {name}->{cand}: {type(e).__name__}")
-                continue
-            if verdict.get("related"):
-                pred = schema.coerce_predicate(verdict.get("predicate", ""))
-                links.append((cand, pred, verdict.get("statement", "")))
-            if len(links) >= cfg.top_k:
-                break
+            except Exception as e:  # bad response — entity still gets a page, no links
+                print(f"    skip relate {name}: {type(e).__name__}")
+                verdict = {}
+            for rel in verdict.get("relations", []):
+                target = (rel.get("target") or "").strip()
+                if target not in cand_records:   # model invented/garbled a target
+                    continue
+                pred = schema.coerce_predicate(rel.get("predicate", ""))
+                links.append((target, pred, rel.get("statement", "")))
+                if len(links) >= cfg.top_k:
+                    break
         _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
         written += 1
         print(f"  wrote entity '{name}' with {len(links)} relations")

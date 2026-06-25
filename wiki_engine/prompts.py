@@ -48,3 +48,42 @@ def relate_prompt(
         'Return JSON: {"related": true|false, "predicate": "<one from the list>", '
         '"statement": "one sentence describing the relationship"}.'
     )
+
+
+RELATE_BATCH_SYSTEM = (
+    "You label relationships from one source entity to several candidate "
+    "entities at once. Judge each candidate independently. Be precise: include "
+    "ONLY candidates that are meaningfully related; omit the rest. Reply as JSON."
+)
+
+
+def relate_batch_prompt(
+    entity: str,
+    entity_summary: str,
+    candidates: list[tuple[str, str]],
+    predicates: list[str] | None = None,
+) -> str:
+    """One prompt covering ALL candidate neighbours of `entity`.
+
+    Collapses the old per-pair relate calls (O(n·K) LLM calls) into one call
+    per entity (O(n)). The model returns a `relations` array keyed by `target`
+    so each verdict maps back to its candidate.
+    """
+    vocab = ", ".join(sorted(predicates)) if predicates else (
+        "is-a, part-of, depends-on, uses, implements, enables, competes-with, "
+        "alternative-to, complements, contradicts, precedes, related-to"
+    )
+    cand_lines = "\n".join(
+        f'- "{name}" — {summary}' for name, summary in candidates
+    )
+    return (
+        f'SOURCE entity: "{entity}" — {entity_summary}\n\n'
+        f"CANDIDATE entities:\n{cand_lines}\n\n"
+        "For each candidate that is meaningfully related to the SOURCE, choose "
+        f"the single best directional predicate ONLY from this list: {vocab}.\n"
+        "Omit candidates that are not related. Each relation's \"target\" must be "
+        "copied verbatim from a candidate name above.\n"
+        'Return JSON: {"relations": [{"target": "<candidate name>", '
+        '"predicate": "<one from the list>", '
+        '"statement": "one sentence describing the relationship"}]}.'
+    )

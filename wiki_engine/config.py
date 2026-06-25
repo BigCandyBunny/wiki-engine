@@ -21,6 +21,14 @@ class Config:
     )
     top_k: int = int(os.environ.get("WIKI_TOP_K", "8"))
 
+    # Generation provider: "ollama" (default, local qwen) or "cloud" (an
+    # OpenAI-compatible endpoint — GLM-5.2 / Haiku). Embeddings stay local either
+    # way. For cloud, set WIKI_CLOUD_BASE_URL, WIKI_CLOUD_MODEL, WIKI_CLOUD_API_KEY.
+    gen_provider: str = os.environ.get("WIKI_GEN_PROVIDER", "ollama")
+    cloud_base_url: str = os.environ.get("WIKI_CLOUD_BASE_URL", "")
+    cloud_model: str = os.environ.get("WIKI_CLOUD_MODEL", "")
+    cloud_api_key: str = os.environ.get("WIKI_CLOUD_API_KEY", "")
+
 
 def load() -> Config:
     return Config()
