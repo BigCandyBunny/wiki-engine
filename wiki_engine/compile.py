@@ -15,11 +15,11 @@ from . import config, prompts
 from .cloud_client import CloudClient, HybridClient
 from .frontmatter import render
 from .links import has_min_links
-from .naming import slug, wikilink
+from .naming import canonical_key, slug, wikilink
 from .ollama_client import OllamaClient
 from .provenance import content_sha256, footnote
 from .schema import Schema
-from .store import VectorStore, top_k_cosine
+from .store import VectorStore, normalize_rows, top_k_cosine
 
 
 def build_client(cfg: config.Config):
@@ -32,7 +32,8 @@ def build_client(cfg: config.Config):
                 "WIKI_GEN_PROVIDER=cloud needs WIKI_CLOUD_BASE_URL, "
                 "WIKI_CLOUD_MODEL and WIKI_CLOUD_API_KEY to be set."
             )
-        cloud = CloudClient(cfg.cloud_base_url, cfg.cloud_model, cfg.cloud_api_key)
+        cloud = CloudClient(cfg.cloud_base_url, cfg.cloud_model, cfg.cloud_api_key,
+                            json_mode=cfg.cloud_json_mode)
         return HybridClient(embed_client=ollama, gen_client=cloud)
     return ollama
 
@@ -125,8 +126,18 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
                 name = item.get("name", "").strip()
                 if not name:
                     continue
+                # Dedup: merge casing/whitespace variants into the first-seen
+                # entity (e.g. "Vector Database" / "vector database"). The key is
+                # conservative; skip the lookup if it is empty so empty keys can
+                # never become a merge sink.
+                key = canonical_key(name)
+                canonical = store.record_for_canonical(key) if key else None
+                if canonical:
+                    name = canonical
                 prev = store.get_record(name)
-                summary = item.get("summary") or (prev["summary"] if prev else "")
+                # Keep the first-seen summary on a merge; only fall back to the
+                # new item's summary when we have none yet.
+                summary = (prev["summary"] if prev else "") or item.get("summary") or ""
                 tags = sorted(set(prev["tags"] if prev else []) | set(item.get("tags", [])))
                 srcs = sorted(set(prev["sources"] if prev else []) | {rel})
                 central = bool(prev and prev["central"]) or _as_float(item.get("salience")) >= 0.6
@@ -142,33 +153,44 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
     # Pass 2: relate ONLY touched entities, against the FULL persisted set.
     # Matrix loaded once; stored vectors reused (no re-embed, no O(n^2) DB I/O).
     names, matrix = store.all_vectors()
+    nmatrix = normalize_rows(matrix)   # normalize the corpus ONCE, reuse per entity
     row = {n: i for i, n in enumerate(names)}
 
     def page_worthy(record) -> bool:
         return schema.should_create_page(len(record["sources"]), record["central"])
 
+    # Records are read-only in this pass; cache so a popular neighbour that
+    # recurs across many entities is decoded once, not per occurrence.
+    rec_cache: dict = {}
+
+    def cached_record(n):
+        if n not in rec_cache:
+            rec_cache[n] = store.get_record(n)
+        return rec_cache[n]
+
     written = 0
     for name in sorted(touched):
-        rec = store.get_record(name)
+        rec = cached_record(name)
         if rec is None or not page_worthy(rec):
             continue  # sub-threshold entities stay in the store, no page yet
         i = row.get(name)
         if i is None:
             continue
-        # Gather page-worthy neighbours, then label them all in ONE batched call
-        # (collapses the old O(K) per-entity LLM calls to O(1)).
-        neighbours = top_k_cosine(matrix[i], matrix, cfg.top_k * 2 + 1)
-        candidates = []          # [(cand_name, cand_summary)]
-        cand_records = {}        # cand_name -> record (to re-validate the target)
+        # Gather page-worthy neighbours (in descending similarity order), then
+        # label them all in ONE batched call (collapses O(K) calls to O(1)).
+        neighbours = top_k_cosine(matrix[i], nmatrix, cfg.top_k * 2 + 1,
+                                  matrix_normalized=True)
+        candidates = []          # [(cand_name, cand_summary)] in similarity order
+        cand_rank = {}           # cand_name -> rank (0 = nearest) for re-ordering
         for j, _ in neighbours:
             cand = names[j]
-            if cand == name:
+            if cand == name or cand in cand_rank:
                 continue
-            crec = store.get_record(cand)
+            crec = cached_record(cand)
             if crec is None or not page_worthy(crec):
                 continue
+            cand_rank[cand] = len(candidates)
             candidates.append((cand, crec["summary"]))
-            cand_records[cand] = crec
 
         links = []
         if candidates:
@@ -181,14 +203,17 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             except Exception as e:  # bad response — entity still gets a page, no links
                 print(f"    skip relate {name}: {type(e).__name__}")
                 verdict = {}
+            # Keep one link per target (dedup), ordered by neighbour similarity
+            # (not the model's arbitrary order), then cap at top_k.
+            picked = {}
             for rel in verdict.get("relations", []):
                 target = (rel.get("target") or "").strip()
-                if target not in cand_records:   # model invented/garbled a target
-                    continue
+                if target not in cand_rank or target in picked:
+                    continue  # invented/garbled or duplicate target
                 pred = schema.coerce_predicate(rel.get("predicate", ""))
-                links.append((target, pred, rel.get("statement", "")))
-                if len(links) >= cfg.top_k:
-                    break
+                picked[target] = (target, pred, rel.get("statement", ""))
+            ordered = sorted(picked.values(), key=lambda t: cand_rank[t[0]])
+            links = ordered[:cfg.top_k]
         _write_entity(cfg, name, rec["summary"], rec["tags"], rec["sources"], links, dry_run)
         written += 1
         print(f"  wrote entity '{name}' with {len(links)} relations")

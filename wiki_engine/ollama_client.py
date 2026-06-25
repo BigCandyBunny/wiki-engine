@@ -5,13 +5,13 @@ IO seam — kept minimal so the pure logic above stays testable. qwen3 emits
 """
 from __future__ import annotations
 
-import json
 import re
 
 import requests
 
+from .jsonparse import loads_lenient
+
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
-_JSON = re.compile(r"\{.*\}|\[.*\]", re.DOTALL)
 
 
 class OllamaClient:
@@ -51,12 +51,5 @@ class OllamaClient:
 
 
 def _parse_json(text: str):
-    """Strip qwen reasoning and parse the first JSON value found."""
-    cleaned = _THINK.sub("", text).strip()
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        m = _JSON.search(cleaned)
-        if not m:
-            raise
-        return json.loads(m.group(0))
+    """Strip qwen reasoning, then leniently parse the first JSON value found."""
+    return loads_lenient(_THINK.sub("", text))

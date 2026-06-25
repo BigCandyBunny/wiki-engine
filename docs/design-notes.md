@@ -153,15 +153,34 @@ local-Qwen run in an isolated vault:
   runs walk the corpus in batches (`deploy/run-batch.sh`, default 2000) — each
   batch writes its pages and stops for inspection before more compute/cost.
 
-**Validated finding — cross-batch entity duplication (open).** A real run produced
-both `retrieval-augmented-generation.md` and `retrieval-augmented-generation-rag.md`
-for the same concept (and the extractor coined `Vector Database` vs `vector
-database`, which only merged by slug luck). The pipeline doesn't crash and lint
-passes, but the graph fragments one entity across surface forms. Batching doesn't
-cause this but makes it more visible. **Fix (next increment):** embedding-based
-dedup at upsert — before creating a new entity, check nearest existing vector
-above a threshold and merge/alias instead of forking. Reuses the store + embedder
-we already have (same mechanism as §5-step-2 grounding); no new O(n²).
+**Entity duplication — partially fixed (conservative dedup), acronym case still open.**
+A real run produced both `retrieval-augmented-generation.md` and
+`retrieval-augmented-generation-rag.md` for one concept, plus `Vector Database`
+vs `vector database`. Shipped fix: a `canonical` key (`naming.canonical_key`) +
+`store.record_for_canonical` merge variants into the first-seen record at pass-1
+upsert (sources accumulate, first-seen summary kept).
+
+The key is deliberately **conservative — lowercase + whitespace only**. A
+code-review pass proved that the original aggressive version (strip parentheticals
++ punctuation) silently *corrupted* data: `Model (training)`/`Model (inference)`,
+`C++`/`C#`, and any all-punctuation name (→ empty key, an unbounded merge sink)
+all fused into one page. A false merge is far worse than a missed one, so the key
+now collapses only casing/whitespace. Verified: `Vector Database`/`vector database`
+merge to one page carrying both sources; distinct disambiguated entities stay
+separate; lint clean.
+
+**Still open — acronym↔expansion** (`RAG (Retrieval-Augmented Generation)` vs the
+bare expansion): unmergeable by string rules without risking false merges. Proper
+fix is **embedding-similarity + LLM-confirm** at upsert (nearest existing vector
+above a threshold, model confirms same-entity → merge/alias), or a human-curated
+alias table in `SCHEMA.md`. The `canonical` column is the seam for either.
+
+Other review fixes folded in: batched-relate links now dedup targets and follow
+neighbour-similarity order (not model emit order); lenient JSON parsing
+(`jsonparse.loads_lenient`, shared by both clients) replaces a greedy first-to-last
+brace regex; cloud `response_format` is config-gated (`WIKI_CLOUD_JSON_MODE`) for
+endpoints that reject it; pass-2 caches records and normalizes the corpus matrix
+once instead of per entity.
 
 ## 7. Open / future
 

@@ -1,4 +1,27 @@
-from wiki_engine.naming import slug, wikilink
+from wiki_engine.naming import canonical_key, slug, wikilink
+
+
+def test_canonical_key_merges_casing_and_whitespace_only():
+    # casing + whitespace variants of the SAME entity collapse
+    assert canonical_key("Vector Database") == canonical_key("vector database")
+    assert canonical_key("  Multi-Agent   Systems ") == "multi-agent systems"
+
+
+def test_canonical_key_keeps_disambiguators_distinct():
+    # parenthetical disambiguators must NOT merge (would silently corrupt a page)
+    assert canonical_key("Model (training)") != canonical_key("Model (inference)")
+    assert canonical_key("Python (programming language)") != canonical_key("Python (snake)")
+    # symbol-bearing names stay distinct
+    assert canonical_key("C++") != canonical_key("C#")
+    assert canonical_key("large language model") != canonical_key("LLM agent")
+
+
+def test_canonical_key_never_empties_a_nonblank_name():
+    # all-punctuation / parenthetical-only names must not collapse to "" (which
+    # would make them all merge into one sink entity)
+    assert canonical_key("(RAG)") != ""
+    assert canonical_key("!!!") != ""
+    assert canonical_key("(RAG)") != canonical_key("(TBD)")
 
 
 def test_slug_is_kebab_lowercase():

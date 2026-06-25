@@ -28,6 +28,9 @@ class Config:
     cloud_base_url: str = os.environ.get("WIKI_CLOUD_BASE_URL", "")
     cloud_model: str = os.environ.get("WIKI_CLOUD_MODEL", "")
     cloud_api_key: str = os.environ.get("WIKI_CLOUD_API_KEY", "")
+    # response_format=json_object: GLM-5.2 supports it; set 0 for endpoints that
+    # reject it (e.g. Anthropic's OpenAI-compat layer for Haiku).
+    cloud_json_mode: bool = os.environ.get("WIKI_CLOUD_JSON_MODE", "1") != "0"
 
 
 def load() -> Config:

@@ -12,14 +12,18 @@ import struct
 
 import numpy as np
 
+from .naming import canonical_key
+
 # Extra columns added to `entities` for incremental compile. Persisting the
 # summary/tags/sources/central per entity lets a later run relate a NEW entity
-# against EXISTING ones without re-reading their source files.
+# against EXISTING ones without re-reading their source files. `canonical` is a
+# normalized name key used to merge surface-form variants into one record.
 _RECORD_COLUMNS = (
     ("summary", "TEXT"),
     ("tags", "TEXT"),       # json list
     ("sources", "TEXT"),    # json list
     ("central", "INTEGER"),
+    ("canonical", "TEXT"),
 )
 
 
@@ -31,12 +35,24 @@ def _unpack(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32)
 
 
-def top_k_cosine(query: np.ndarray, matrix: np.ndarray, k: int) -> list[tuple[int, float]]:
-    """Return (row_index, score) of the k most cosine-similar rows. Pure."""
+def normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    """L2-normalize each row. Precompute once when the same matrix is queried
+    many times (pass 2), so top_k_cosine can skip the per-call renormalization."""
+    if matrix.size == 0:
+        return matrix
+    return matrix / (np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-12)
+
+
+def top_k_cosine(query: np.ndarray, matrix: np.ndarray, k: int,
+                 matrix_normalized: bool = False) -> list[tuple[int, float]]:
+    """Return (row_index, score) of the k most cosine-similar rows. Pure.
+
+    Pass `matrix_normalized=True` when `matrix` rows are already unit vectors
+    (see normalize_rows) to avoid re-normalizing the whole corpus per call."""
     if matrix.size == 0:
         return []
     q = query / (np.linalg.norm(query) + 1e-12)
-    m = matrix / (np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-12)
+    m = matrix if matrix_normalized else normalize_rows(matrix)
     scores = m @ q
     order = np.argsort(-scores)[:k]
     return [(int(i), float(scores[i])) for i in order]
@@ -59,6 +75,9 @@ class VectorStore:
         for col, typ in _RECORD_COLUMNS:
             if col not in existing:
                 self.conn.execute(f"ALTER TABLE entities ADD COLUMN {col} {typ}")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entities_canonical ON entities(canonical)"
+        )
         self.conn.commit()
 
     def upsert(self, name: str, vec: list[float]) -> None:
@@ -72,14 +91,25 @@ class VectorStore:
     def upsert_record(self, name, vec, summary, tags, sources, central) -> None:
         """Upsert an entity with its full record (vector + metadata)."""
         self.conn.execute(
-            "INSERT INTO entities(name, vec, dim, summary, tags, sources, central) "
-            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+            "INSERT INTO entities(name, vec, dim, summary, tags, sources, central, canonical) "
+            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
             "vec=excluded.vec, dim=excluded.dim, summary=excluded.summary, "
-            "tags=excluded.tags, sources=excluded.sources, central=excluded.central",
+            "tags=excluded.tags, sources=excluded.sources, central=excluded.central, "
+            "canonical=excluded.canonical",
             (name, _pack(vec), len(vec), summary,
-             json.dumps(tags), json.dumps(sources), 1 if central else 0),
+             json.dumps(tags), json.dumps(sources), 1 if central else 0,
+             canonical_key(name)),
         )
         self.conn.commit()
+
+    def record_for_canonical(self, key: str):
+        """Name of the first-seen entity whose canonical key matches, or None.
+        Lets pass 1 merge a surface-form variant into the existing record."""
+        row = self.conn.execute(
+            "SELECT name FROM entities WHERE canonical=? ORDER BY rowid LIMIT 1",
+            (key,),
+        ).fetchone()
+        return None if row is None else row[0]
 
     def get_record(self, name: str):
         """Return {vec, summary, tags, sources, central} for an entity, or None."""
