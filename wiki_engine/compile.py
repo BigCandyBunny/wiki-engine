@@ -21,6 +21,15 @@ from .schema import Schema
 from .store import VectorStore, top_k_cosine
 
 
+def _as_float(value, default: float = 0.0) -> float:
+    """Coerce a model-supplied field to float. Qwen sometimes returns numbers as
+    strings (e.g. salience "0.9"); a bare float() would raise and abort the run."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _load_schema(cfg: config.Config) -> Schema:
     path = os.path.join(cfg.vault, "SCHEMA.md")
     with open(path, encoding="utf-8") as f:
@@ -92,17 +101,21 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             print(f"  SKIP extract {rel}: {type(e).__name__}")
             continue
         for item in result.get("items", []):
-            name = item.get("name", "").strip()
-            if not name:
+            try:
+                name = item.get("name", "").strip()
+                if not name:
+                    continue
+                prev = store.get_record(name)
+                summary = item.get("summary") or (prev["summary"] if prev else "")
+                tags = sorted(set(prev["tags"] if prev else []) | set(item.get("tags", [])))
+                srcs = sorted(set(prev["sources"] if prev else []) | {rel})
+                central = bool(prev and prev["central"]) or _as_float(item.get("salience")) >= 0.6
+                store.upsert_record(name, client.embed(f"{name}: {summary}"),
+                                    summary, tags, srcs, central)
+                touched.add(name)
+            except Exception as e:  # one malformed item must not abort the source/batch
+                print(f"  SKIP item {item.get('name', '?')!r} in {rel}: {type(e).__name__}")
                 continue
-            prev = store.get_record(name)
-            summary = item.get("summary") or (prev["summary"] if prev else "")
-            tags = sorted(set(prev["tags"] if prev else []) | set(item.get("tags", [])))
-            srcs = sorted(set(prev["sources"] if prev else []) | {rel})
-            central = bool(prev and prev["central"]) or item.get("salience", 0) >= 0.6
-            store.upsert_record(name, client.embed(f"{name}: {summary}"),
-                                summary, tags, srcs, central)
-            touched.add(name)
         store.set_source_hash(rel, sha)
         print(f"  extracted {len(result.get('items', []))} from {rel}")
 

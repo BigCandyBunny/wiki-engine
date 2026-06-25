@@ -24,6 +24,11 @@ class FakeClient:
         if system == prompts.EXTRACT_SYSTEM:
             if "TOKEN_BAD" in prompt:
                 raise ValueError("malformed json from model")
+            if "TOKEN_STRSAL" in prompt:
+                # model returned salience as a STRING — must not crash the run
+                return {"items": [{"name": "Gamma", "type": "entity",
+                                   "salience": "0.9", "summary": "gamma",
+                                   "tags": ["llms"]}]}
             for token, name in ENTITY_BY_TOKEN.items():
                 if token in prompt:
                     return {"items": [{"name": name, "type": "entity",
@@ -41,6 +46,7 @@ def _vault(tmp_path):
     (v / "raw" / "articles" / "a.md").write_text("TOKEN_ALPHA body")
     (v / "raw" / "articles" / "bad.md").write_text("TOKEN_BAD body")
     (v / "raw" / "articles" / "b.md").write_text("TOKEN_BETA body")
+    (v / "raw" / "articles" / "s.md").write_text("TOKEN_STRSAL body")
     return v
 
 
@@ -55,3 +61,4 @@ def test_bad_source_is_skipped_others_still_written(tmp_path):
     assert "alpha.md" in written
     assert "beta.md" in written            # batch continued past the bad source
     assert "bad.md" not in written         # the failing source produced no page
+    assert "gamma.md" in written           # string salience coerced, not crashed
