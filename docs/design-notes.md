@@ -182,6 +182,44 @@ brace regex; cloud `response_format` is config-gated (`WIKI_CLOUD_JSON_MODE`) fo
 endpoints that reject it; pass-2 caches records and normalizes the corpus matrix
 once instead of per entity.
 
+## 6c. Embedding-based dedup — built, works when enabled, OFF by default (2026-06-25)
+
+To catch the acronym↔expansion dups conservative `canonical_key` can't (§6b),
+added embedding dedup: a new entity's nearest existing entities (in-memory
+`DedupIndex`, seeded from the store, vectorized cosine — no per-entity DB scan)
+are checked against an **LLM same-entity gate** (`prompts.same_entity_prompt`)
+before merging. The gate makes false merges structurally impossible regardless of
+threshold; the embedding only decides *whom to ask about*. The new entity's
+upsert embedding is reused (no extra embed); a confirmed merge reuses the
+existing vector.
+
+**Measured reality (nomic-embed-text) — the embedding is a weak recall signal.**
+On the smoke corpus:
+
+| pair | kind | cos(name+summary) | cos(name only) |
+|------|------|------|------|
+| `RAG` ↔ `Retrieval-Augmented Generation` | SAME | 0.74 | 0.84 |
+| `Vector Database` ↔ `vector database` | SAME | — | 0.37 |
+| `LLM Agent` ↔ `large language model` | different | — | 0.39 |
+| `Ollama` ↔ `LLM Agent` | different | — | 0.96 |
+| `Vector Database` ↔ `RAG` | different | 0.76 | 0.89 |
+
+The true duplicate (RAG, 0.74) scores **below** unrelated-but-related pairs
+(0.76–0.96), and is often **not** the top-1 neighbour. Consequences baked into
+the design: (1) check the **top-K** candidates above threshold, not top-1; (2) a
+threshold low enough to catch real dups (~0.72) sweeps in many related pairs, so
+the LLM gate fires up to K times per new entity — roughly **O(n·K) extra
+same-entity calls**, likely the build's largest LLM cost (≈$15–20 on GLM/Haiku
+for the full corpus, tiny prompts).
+
+**Verdict:** functional and safe (a real run merged `RAG`/`Retrieval-Augmented
+Generation` with zero false merges — the Qwen gate held), but the cost/recall
+tradeoff is poor with this embedder, so it is **off by default** (`WIKI_DEDUP=0`).
+Enable per run with `WIKI_DEDUP=1` (tune `WIKI_DEDUP_THRESHOLD`,
+`WIKI_DEDUP_CANDIDATES`). The reliable, near-free alternative for a known
+acronym set is a curated **alias table** in `SCHEMA.md` — deterministic, no LLM,
+no false-merge risk. A better STS/entity-tuned embedder would also raise recall.
+
 ## 7. Open / future
 
 - ANN recall index (pgvector HNSW) when entity count outgrows brute-force cosine.

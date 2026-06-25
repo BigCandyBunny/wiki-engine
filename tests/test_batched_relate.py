@@ -68,7 +68,9 @@ def _vault(tmp_path):
 
 def test_one_relate_call_per_entity_and_links_written(tmp_path):
     v = _vault(tmp_path)
-    cfg = Config(vault=str(v), index_db=str(tmp_path / "idx" / "v.db"))
+    # isolate the relate path: dedup off so same-entity calls don't inflate counts
+    cfg = Config(vault=str(v), index_db=str(tmp_path / "idx" / "v.db"),
+                 dedup_enabled=False)
     client = BatchClient()
 
     run(limit=None, dry_run=False, cfg=cfg, client=client, store=VectorStore(cfg.index_db))

@@ -20,6 +20,16 @@ class Config:
         "WIKI_INDEX_DB", "/mnt/data/vaults/aios-wiki/.index/vectors.db"
     )
     top_k: int = int(os.environ.get("WIKI_TOP_K", "8"))
+    # Embedding-based dedup: when a new entity's nearest existing entities clear
+    # this cosine threshold, an LLM confirms whether they are the SAME entity
+    # before merging. The threshold only gates WHEN to ask; the LLM is the gate.
+    # OFF by default: measured on nomic-embed-text, cosine does NOT separate
+    # same-vs-related entities (true duplicates can score BELOW related pairs),
+    # so this adds LLM cost for unreliable recall. See design-notes §6c. Prefer
+    # the conservative canonical_key merge (always on) + a curated alias table.
+    dedup_enabled: bool = os.environ.get("WIKI_DEDUP", "0") != "0"
+    dedup_threshold: float = float(os.environ.get("WIKI_DEDUP_THRESHOLD", "0.72"))
+    dedup_candidates: int = int(os.environ.get("WIKI_DEDUP_CANDIDATES", "5"))
 
     # Generation provider: "ollama" (default, local qwen) or "cloud" (an
     # OpenAI-compatible endpoint — GLM-5.2 / Haiku). Embeddings stay local either

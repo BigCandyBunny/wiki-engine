@@ -50,6 +50,27 @@ def relate_prompt(
     )
 
 
+SAME_ENTITY_SYSTEM = (
+    "You decide whether two short entity descriptions denote the SAME real-world "
+    "entity (e.g. an acronym and its expansion, or two names for one thing). Be "
+    "strict: entities that are merely related, of the same kind, or commonly used "
+    "together are NOT the same. When unsure, answer false. Reply as JSON."
+)
+
+
+def same_entity_prompt(a: str, a_summary: str, b: str, b_summary: str) -> str:
+    """Gate for embedding-based dedup: confirm a near-duplicate pair really is one
+    entity before merging their pages (a false merge silently corrupts a page)."""
+    return (
+        f'Entity 1: "{a}" — {a_summary}\n'
+        f'Entity 2: "{b}" — {b_summary}\n\n'
+        "Do these two descriptions refer to the SAME entity (the same specific "
+        "thing — e.g. an acronym vs its full name)? Different-but-related entities "
+        "(a tool vs its category, a part vs its whole) are NOT the same.\n"
+        'Return JSON: {"same": true|false}.'
+    )
+
+
 RELATE_BATCH_SYSTEM = (
     "You label relationships from one source entity to several candidate "
     "entities at once. Judge each candidate independently. Be precise: include "

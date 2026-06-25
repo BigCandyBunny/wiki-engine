@@ -20,3 +20,9 @@ def test_relate_batch_prompt_lists_all_candidates_and_vocab():
 def test_relate_batch_prompt_empty_candidates_is_still_valid_text():
     p = prompts.relate_batch_prompt("Solo", "alone", [], predicates=["related-to"])
     assert "Solo" in p
+
+
+def test_same_entity_prompt_names_both_and_asks_same():
+    p = prompts.same_entity_prompt("RAG", "an acronym", "Retrieval-Augmented Generation", "the method")
+    assert "RAG" in p and "Retrieval-Augmented Generation" in p
+    assert "same" in p.lower()

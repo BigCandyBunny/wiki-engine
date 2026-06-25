@@ -13,6 +13,7 @@ import os
 
 from . import config, prompts
 from .cloud_client import CloudClient, HybridClient
+from .dedup import DedupIndex
 from .frontmatter import render
 from .links import has_min_links
 from .naming import canonical_key, slug, wikilink
@@ -36,6 +37,18 @@ def build_client(cfg: config.Config):
                             json_mode=cfg.cloud_json_mode)
         return HybridClient(embed_client=ollama, gen_client=cloud)
     return ollama
+
+
+def _confirm_same(client, a, a_summary, b, b_summary) -> bool:
+    """LLM gate for embedding dedup. Any error → not same (never merge on doubt)."""
+    try:
+        verdict = client.generate_json(
+            prompts.same_entity_prompt(a, a_summary, b, b_summary),
+            prompts.SAME_ENTITY_SYSTEM,
+        )
+        return bool(verdict.get("same"))
+    except Exception:
+        return False
 
 
 def _as_float(value, default: float = 0.0) -> float:
@@ -100,6 +113,11 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
     # later run can relate against entities it didn't re-read this run.
     # `limit` caps the number of sources actually PROCESSED (post-skip), so
     # repeated runs walk the corpus in batches instead of re-targeting the head.
+    # In-memory near-neighbour index for embedding-based dedup, seeded from the
+    # persisted set so a new batch dedups against everything compiled so far.
+    dedup = DedupIndex.from_store(store) if cfg.dedup_enabled else None
+    indexed = set(dedup.names) if dedup is not None else None
+
     touched: set[str] = set()
     skipped = unchanged = processed = 0
     for src in sources:
@@ -138,11 +156,32 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
                 # Keep the first-seen summary on a merge; only fall back to the
                 # new item's summary when we have none yet.
                 summary = (prev["summary"] if prev else "") or item.get("summary") or ""
+                vec = client.embed(f"{name}: {summary}")
+                # Embedding-based dedup: for a genuinely NEW entity (no exact
+                # canonical match), scan the nearest existing entities above the
+                # threshold and merge into the FIRST one the LLM confirms is the
+                # same (reusing its stored vector — no second embed). We check
+                # several candidates, not just the top-1: the embedder does not
+                # cleanly rank a true duplicate above merely-related neighbours.
+                if prev is None and dedup is not None:
+                    for cand_name, score in dedup.nearest_k(vec, cfg.dedup_candidates,
+                                                            exclude=name):
+                        if score < cfg.dedup_threshold:
+                            break
+                        crec = store.get_record(cand_name)
+                        if crec is not None and _confirm_same(
+                                client, name, summary, cand_name, crec["summary"]):
+                            print(f"  dedup: '{name}' -> '{cand_name}' (cos {score:.2f})")
+                            name, prev, vec = cand_name, crec, crec["vec"]
+                            summary = prev["summary"] or summary
+                            break
                 tags = sorted(set(prev["tags"] if prev else []) | set(item.get("tags", [])))
                 srcs = sorted(set(prev["sources"] if prev else []) | {rel})
                 central = bool(prev and prev["central"]) or _as_float(item.get("salience")) >= 0.6
-                store.upsert_record(name, client.embed(f"{name}: {summary}"),
-                                    summary, tags, srcs, central)
+                store.upsert_record(name, vec, summary, tags, srcs, central)
+                if dedup is not None and name not in indexed:
+                    dedup.add(name, vec)
+                    indexed.add(name)
                 touched.add(name)
             except Exception as e:  # one malformed item must not abort the source/batch
                 print(f"  SKIP item {item.get('name', '?')!r} in {rel}: {type(e).__name__}")
