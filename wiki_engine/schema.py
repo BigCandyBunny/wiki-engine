@@ -46,8 +46,20 @@ class Schema:
         """Return tags not in the controlled taxonomy."""
         return [t for t in tags if t not in self.tags]
 
-    def should_create_page(self, source_count: int, central: bool) -> bool:
-        """A page is warranted at >=min_sources, or if central to one source."""
+    def should_create_page(self, source_count: int, central: bool,
+                           min_sources_override: int | None = None) -> bool:
+        """A page is warranted at >=min_sources, or if central to one source.
+
+        `min_sources_override` (the --min-sources flag) makes the threshold
+        binding and IGNORES centrality. Measured on the real vault 2026-08-01:
+        `central` is set on 3529 of 3958 entities (89%), so the default
+        `central or ...` rule gives a page to nearly everything — including the
+        87.7% of entities appearing in exactly one source, which by definition
+        bridge nothing. Deferring to centrality here would make the flag a no-op,
+        so the override deliberately wins.
+        """
+        if min_sources_override is not None:
+            return source_count >= min_sources_override
         return central or source_count >= self.min_sources_for_page
 
     def coerce_predicate(self, predicate: str) -> str:
