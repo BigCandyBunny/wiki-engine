@@ -70,6 +70,19 @@ def _entity_path(cfg: config.Config, name: str) -> str:
     return os.path.join(cfg.vault, "entities", f"{slug(name)}.md")
 
 
+def select_linked_targets(names, broken_targets):
+    """Store entities whose slug is linked from a page but which have none.
+
+    --min-sources excludes a sub-threshold entity as a page AND as a link
+    candidate, so its bridges vanish silently. These are often the
+    interesting ones: on the real vault 2026-08-02 a-barrel-of-intelligence
+    bridged to claude-xai-ammonia-research and norway-s-ai-research-centers-
+    investment, both single-source.
+    """
+    by_slug = {slug(n): n for n in names}
+    return {by_slug[t] for t in broken_targets if t in by_slug}
+
+
 def select_missing_pages(names, record_for, page_worthy, path_for,
                          exists=os.path.exists):
     """Entities that warrant a page but have none on disk.
@@ -117,7 +130,7 @@ def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
 
 def run(limit: int | None, dry_run: bool, full: bool = False,
         cfg=None, client=None, store=None, min_sources: int | None = None,
-        rewrite_missing: bool = False) -> None:
+        rewrite_missing: bool = False, include_linked: bool = False) -> None:
     cfg = cfg or config.load()
     schema = _load_schema(cfg)
     client = client or build_client(cfg)
@@ -235,16 +248,29 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             rec_cache[n] = store.get_record(n)
         return rec_cache[n]
 
+    forced: set[str] = set()
     if rewrite_missing:
         touched = select_missing_pages(
             names, cached_record, page_worthy, lambda n: _entity_path(cfg, n)
         )
-        print(f'  rewrite-missing: {len(touched)} absent page(s) to write')
+        if include_linked:
+            # Local imports: lint is a sibling entry point, not a dependency
+            # of the compile path, and this keeps it that way.
+            from .lint import collect_pages
+            from .links import find_broken_links
+            broken = {t for _, t in find_broken_links(collect_pages(cfg.vault))}
+            forced = select_linked_targets(names, broken)
+            touched |= forced
+            print(f'  include-linked: {len(forced)} linked target(s)')
+        print(f'  rewrite-missing: {len(touched)} page(s) to write')
 
     written = 0
     for name in sorted(touched):
         rec = cached_record(name)
-        if rec is None or not page_worthy(rec):
+        # `forced` holds entities that fail the threshold but are LINKED TO
+        # by a page that passed it — writing them turns a dangling bridge
+        # into a real graph edge.
+        if rec is None or (name not in forced and not page_worthy(rec)):
             continue  # sub-threshold entities stay in the store, no page yet
         i = row.get(name)
         if i is None:
@@ -260,7 +286,10 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             if cand == name or cand in cand_rank:
                 continue
             crec = cached_record(cand)
-            if crec is None or not page_worthy(crec):
+            # Under --include-linked a sub-threshold entity may still be a
+            # link candidate: dropping it here is what silently deletes the
+            # cross-domain bridges the filter was never meant to touch.
+            if crec is None or (not include_linked and not page_worthy(crec)):
                 continue
             cand_rank[cand] = len(candidates)
             candidates.append((cand, crec["summary"]))
@@ -305,6 +334,11 @@ def main() -> None:
                          "centrality. 87.7%% of entities appear in exactly one "
                          "source and cannot bridge anything; --min-sources 2 cuts "
                          "page-writing by ~88%% with no loss of cross-domain links.")
+    ap.add_argument("--include-linked", action="store_true",
+                    help="keep sub-threshold entities as link candidates, and "
+                         "(with --rewrite-missing) give a page to anything an "
+                         "existing page links to. Preserves single-source "
+                         "bridges that --min-sources would otherwise drop.")
     ap.add_argument("--rewrite-missing", action="store_true",
                     help="write only pages that are absent from disk, without "
                          "re-extracting any source. Repairs entities that were "
@@ -314,7 +348,7 @@ def main() -> None:
                     help="reprocess every source, ignoring the unchanged-source ledger")
     args = ap.parse_args()
     run(args.limit, args.dry_run, full=args.full, min_sources=args.min_sources,
-        rewrite_missing=args.rewrite_missing)
+        rewrite_missing=args.rewrite_missing, include_linked=args.include_linked)
 
 
 if __name__ == "__main__":
