@@ -70,6 +70,25 @@ def _entity_path(cfg: config.Config, name: str) -> str:
     return os.path.join(cfg.vault, "entities", f"{slug(name)}.md")
 
 
+def select_missing_pages(names, record_for, page_worthy, path_for,
+                         exists=os.path.exists):
+    """Entities that warrant a page but have none on disk.
+
+    Pass 2 only visits entities *touched* by this run's extraction, so an
+    entity whose source was already in the ledger never gets a page even
+    when it qualifies. Observed 2026-08-02: a killed-and-restarted backfill
+    left 644 multi-source entities page-less and 1276 links dangling.
+    """
+    missing = set()
+    for name in names:
+        record = record_for(name)
+        if record is None or not page_worthy(record):
+            continue
+        if not exists(path_for(name)):
+            missing.add(name)
+    return missing
+
+
 def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
     """Create/refresh an entity page with frontmatter + provenance + wikilinks."""
     path = _entity_path(cfg, name)
@@ -97,7 +116,8 @@ def _write_entity(cfg, name, summary, tags, sources, links, dry_run):
 
 
 def run(limit: int | None, dry_run: bool, full: bool = False,
-        cfg=None, client=None, store=None, min_sources: int | None = None) -> None:
+        cfg=None, client=None, store=None, min_sources: int | None = None,
+        rewrite_missing: bool = False) -> None:
     cfg = cfg or config.load()
     schema = _load_schema(cfg)
     client = client or build_client(cfg)
@@ -120,6 +140,12 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
 
     touched: set[str] = set()
     skipped = unchanged = processed = 0
+    if rewrite_missing:
+        # Repair mode: no extraction at all. The entities already exist in
+        # the store; only their pages are absent. Re-reading the corpus
+        # would cost hours of API calls to learn nothing new.
+        print('  rewrite-missing: skipping extraction')
+        sources = []
     for src in sources:
         if limit and processed >= limit:
             break
@@ -209,6 +235,12 @@ def run(limit: int | None, dry_run: bool, full: bool = False,
             rec_cache[n] = store.get_record(n)
         return rec_cache[n]
 
+    if rewrite_missing:
+        touched = select_missing_pages(
+            names, cached_record, page_worthy, lambda n: _entity_path(cfg, n)
+        )
+        print(f'  rewrite-missing: {len(touched)} absent page(s) to write')
+
     written = 0
     for name in sorted(touched):
         rec = cached_record(name)
@@ -273,10 +305,16 @@ def main() -> None:
                          "centrality. 87.7%% of entities appear in exactly one "
                          "source and cannot bridge anything; --min-sources 2 cuts "
                          "page-writing by ~88%% with no loss of cross-domain links.")
+    ap.add_argument("--rewrite-missing", action="store_true",
+                    help="write only pages that are absent from disk, without "
+                         "re-extracting any source. Repairs entities that were "
+                         "never touched because their source was already in the "
+                         "ledger. Honours --min-sources.")
     ap.add_argument("--full", action="store_true",
                     help="reprocess every source, ignoring the unchanged-source ledger")
     args = ap.parse_args()
-    run(args.limit, args.dry_run, full=args.full, min_sources=args.min_sources)
+    run(args.limit, args.dry_run, full=args.full, min_sources=args.min_sources,
+        rewrite_missing=args.rewrite_missing)
 
 
 if __name__ == "__main__":
