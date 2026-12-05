@@ -1,7 +1,7 @@
 """Runtime configuration, overridable by environment variables.
 
 Defaults target this host (.16): Ollama on localhost, the wiki vault on the
-data SSD. Hermes (.25) can point OLLAMA_URL at http://192.168.1.16:11434.
+data SSD. Hermes (.25) can point OLLAMA_URL at http://<lan>.16:11434.
 """
 from __future__ import annotations
 
